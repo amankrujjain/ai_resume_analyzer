@@ -1,0 +1,428 @@
+// Prisma schema for ResumeTailor AI
+// Docs: https://pris.ly/d/prisma-schema
+
+generator client {
+  provider = "prisma-client-js"
+}
+
+datasource db {
+  provider = "postgresql"
+  url      = env("DATABASE_URL")
+}
+
+// ============================================================
+// Enums
+// ============================================================
+
+enum UserRole {
+  USER
+  ADMIN
+}
+
+enum AuthProvider {
+  LOCAL
+  GOOGLE
+}
+
+enum ResumeStatus {
+  DRAFT
+  PARSING
+  PARSED
+  FAILED
+}
+
+enum AnalysisStatus {
+  PENDING
+  IN_PROGRESS
+  COMPLETED
+  FAILED
+}
+
+enum SuggestionStatus {
+  PENDING
+  ACCEPTED
+  REJECTED
+  REGENERATED
+}
+
+enum ExportFormat {
+  PDF
+  DOCX
+}
+
+enum ExportStatus {
+  QUEUED
+  PROCESSING
+  READY
+  FAILED
+}
+
+enum NotificationType {
+  INFO
+  SUCCESS
+  WARNING
+  ERROR
+}
+
+enum SubscriptionStatus {
+  FREE
+  TRIALING
+  ACTIVE
+  PAST_DUE
+  CANCELED
+  INCOMPLETE
+}
+
+// ============================================================
+// Identity & sessions
+// ============================================================
+
+model User {
+  id              String       @id @default(cuid())
+  email           String       @unique
+  emailVerifiedAt DateTime?
+  passwordHash    String?
+  fullName        String?
+  avatarUrl       String?
+  role            UserRole     @default(USER)
+  authProvider    AuthProvider @default(LOCAL)
+  providerId      String?
+  lastLoginAt     DateTime?
+
+  sessions             Session[]
+  passwordResetTokens  PasswordResetToken[]
+  emailVerifyTokens    EmailVerificationToken[]
+  resumes              Resume[]
+  jobDescriptions      JobDescription[]
+  analyses             ResumeAnalysis[]
+  coverLetters         CoverLetter[]
+  uploadedFiles        UploadedFile[]
+  exports              ResumeExport[]
+  aiUsage              AIUsage[]
+  notifications        Notification[]
+  subscription         Subscription?
+
+  createdAt DateTime  @default(now())
+  updatedAt DateTime  @updatedAt
+  deletedAt DateTime?
+
+  @@index([deletedAt])
+  @@index([authProvider, providerId])
+}
+
+/// Persistent refresh-token sessions. Access tokens stay in memory client-side.
+model Session {
+  id                String   @id @default(cuid())
+  userId            String
+  refreshTokenHash  String   @unique
+  userAgent         String?
+  ipAddress         String?
+  expiresAt         DateTime
+  revokedAt         DateTime?
+  replacedById      String?  // token rotation chain
+
+  user User @relation(fields: [userId], references: [id], onDelete: Cascade)
+
+  createdAt DateTime @default(now())
+  updatedAt DateTime @updatedAt
+
+  @@index([userId])
+  @@index([expiresAt])
+}
+
+/// Single-use password reset tokens (hashed at rest).
+model PasswordResetToken {
+  id        String    @id @default(cuid())
+  userId    String
+  tokenHash String    @unique
+  expiresAt DateTime
+  usedAt    DateTime?
+
+  user User @relation(fields: [userId], references: [id], onDelete: Cascade)
+
+  createdAt DateTime @default(now())
+
+  @@index([userId])
+  @@index([expiresAt])
+}
+
+/// Single-use email verification tokens (hashed at rest).
+model EmailVerificationToken {
+  id        String    @id @default(cuid())
+  userId    String
+  tokenHash String    @unique
+  expiresAt DateTime
+  usedAt    DateTime?
+
+  user User @relation(fields: [userId], references: [id], onDelete: Cascade)
+
+  createdAt DateTime @default(now())
+
+  @@index([userId])
+  @@index([expiresAt])
+}
+
+// ============================================================
+// Resumes & versions
+// ============================================================
+
+model Resume {
+  id        String       @id @default(cuid())
+  userId    String
+  title     String
+  status    ResumeStatus @default(DRAFT)
+  rawText   String?      @db.Text
+  /// Parsed structured representation (sections, bullets, skills, etc.)
+  parsed    Json?
+  sourceFileId String?
+
+  user        User           @relation(fields: [userId], references: [id], onDelete: Cascade)
+  sourceFile  UploadedFile?  @relation(fields: [sourceFileId], references: [id])
+  versions    ResumeVersion[]
+  analyses    ResumeAnalysis[]
+  exports     ResumeExport[]
+
+  createdAt DateTime  @default(now())
+  updatedAt DateTime  @updatedAt
+  deletedAt DateTime?
+
+  @@index([userId, deletedAt])
+  @@index([status])
+}
+
+model ResumeVersion {
+  id         String  @id @default(cuid())
+  resumeId   String
+  versionNo  Int
+  label      String?
+  /// Snapshot of resume content at this version.
+  content    Json
+  /// Optional cached ATS score for this version.
+  atsScoreId String?
+
+  resume   Resume    @relation(fields: [resumeId], references: [id], onDelete: Cascade)
+  atsScore ATSScore? @relation(fields: [atsScoreId], references: [id])
+
+  createdAt DateTime @default(now())
+
+  @@unique([resumeId, versionNo])
+  @@index([resumeId])
+}
+
+// ============================================================
+// Job descriptions & analysis
+// ============================================================
+
+model JobDescription {
+  id        String  @id @default(cuid())
+  userId    String
+  title     String?
+  company   String?
+  rawText   String  @db.Text
+  /// Extracted keywords, required skills, responsibilities, etc.
+  parsed    Json?
+
+  user     User             @relation(fields: [userId], references: [id], onDelete: Cascade)
+  analyses ResumeAnalysis[]
+
+  createdAt DateTime  @default(now())
+  updatedAt DateTime  @updatedAt
+  deletedAt DateTime?
+
+  @@index([userId, deletedAt])
+}
+
+model ResumeAnalysis {
+  id               String         @id @default(cuid())
+  userId           String
+  resumeId         String
+  jobDescriptionId String
+  status           AnalysisStatus @default(PENDING)
+  /// High-level summary returned by the AI engine.
+  summary          Json?
+  errorMessage     String?
+
+  user            User              @relation(fields: [userId], references: [id], onDelete: Cascade)
+  resume          Resume            @relation(fields: [resumeId], references: [id], onDelete: Cascade)
+  jobDescription  JobDescription    @relation(fields: [jobDescriptionId], references: [id], onDelete: Cascade)
+  atsScore        ATSScore?
+  bulletSuggestions BulletSuggestion[]
+
+  createdAt DateTime @default(now())
+  updatedAt DateTime @updatedAt
+
+  @@index([userId])
+  @@index([resumeId, jobDescriptionId])
+  @@index([status])
+}
+
+model ATSScore {
+  id               String @id @default(cuid())
+  analysisId       String @unique
+  overall          Float
+  keywordMatch     Float
+  semanticRelevance Float
+  readability      Float
+  skillCoverage    Float
+  formatting       Float
+  actionVerbs      Float
+  experienceAlign  Float
+  /// Detail: missing keywords, weak bullets, warnings.
+  details          Json?
+
+  analysis        ResumeAnalysis  @relation(fields: [analysisId], references: [id], onDelete: Cascade)
+  versions        ResumeVersion[]
+
+  createdAt DateTime @default(now())
+  updatedAt DateTime @updatedAt
+}
+
+model BulletSuggestion {
+  id           String           @id @default(cuid())
+  analysisId   String
+  section      String?
+  originalText String           @db.Text
+  suggestedText String          @db.Text
+  rationale    String           @db.Text
+  atsImpact    Float?
+  status       SuggestionStatus @default(PENDING)
+  /// Optional fingerprint of source bullet for diff/restore.
+  sourceHash   String?
+
+  analysis ResumeAnalysis @relation(fields: [analysisId], references: [id], onDelete: Cascade)
+
+  createdAt DateTime @default(now())
+  updatedAt DateTime @updatedAt
+
+  @@index([analysisId, status])
+}
+
+// ============================================================
+// AI usage & cover letters
+// ============================================================
+
+model AIUsage {
+  id          String  @id @default(cuid())
+  userId      String
+  feature     String  // 'bullet_rewrite' | 'ats_score' | 'cover_letter' | ...
+  model       String
+  promptTokens Int
+  completionTokens Int
+  totalTokens  Int
+  costUsd      Float?
+  metadata     Json?
+
+  user User @relation(fields: [userId], references: [id], onDelete: Cascade)
+
+  createdAt DateTime @default(now())
+
+  @@index([userId, createdAt])
+  @@index([feature])
+}
+
+model CoverLetter {
+  id               String  @id @default(cuid())
+  userId           String
+  jobDescriptionId String?
+  resumeId         String?
+  title            String?
+  content          String  @db.Text
+  /// Tone, focus, AI metadata.
+  metadata         Json?
+
+  user User @relation(fields: [userId], references: [id], onDelete: Cascade)
+
+  createdAt DateTime  @default(now())
+  updatedAt DateTime  @updatedAt
+  deletedAt DateTime?
+
+  @@index([userId, deletedAt])
+}
+
+// ============================================================
+// Files & exports
+// ============================================================
+
+model UploadedFile {
+  id          String  @id @default(cuid())
+  userId      String
+  storageKey  String  @unique
+  originalName String
+  mimeType    String
+  sizeBytes   Int
+  checksum    String?
+  /// 'resume_source' | 'avatar' | ...
+  purpose     String
+  metadata    Json?
+
+  user    User     @relation(fields: [userId], references: [id], onDelete: Cascade)
+  resumes Resume[]
+
+  createdAt DateTime  @default(now())
+  deletedAt DateTime?
+
+  @@index([userId, purpose])
+}
+
+model ResumeExport {
+  id        String       @id @default(cuid())
+  userId    String
+  resumeId  String
+  format    ExportFormat
+  status    ExportStatus @default(QUEUED)
+  storageKey String?
+  template   String?
+  errorMessage String?
+
+  user   User   @relation(fields: [userId], references: [id], onDelete: Cascade)
+  resume Resume @relation(fields: [resumeId], references: [id], onDelete: Cascade)
+
+  createdAt DateTime @default(now())
+  updatedAt DateTime @updatedAt
+
+  @@index([userId, status])
+  @@index([resumeId])
+}
+
+// ============================================================
+// Notifications
+// ============================================================
+
+model Notification {
+  id        String           @id @default(cuid())
+  userId    String
+  type      NotificationType @default(INFO)
+  title     String
+  body      String?
+  readAt    DateTime?
+  /// Optional action link, related resource id, etc.
+  metadata  Json?
+
+  user User @relation(fields: [userId], references: [id], onDelete: Cascade)
+
+  createdAt DateTime @default(now())
+
+  @@index([userId, readAt])
+}
+
+// ============================================================
+// Billing & subscriptions
+// ============================================================
+
+model Subscription {
+  id                   String             @id @default(cuid())
+  userId               String             @unique
+  stripeCustomerId     String             @unique
+  stripeSubscriptionId String?            @unique
+  stripePriceId        String?
+  status               SubscriptionStatus @default(FREE)
+  currentPeriodEnd     DateTime?
+  cancelAtPeriodEnd    Boolean            @default(false)
+
+  user User @relation(fields: [userId], references: [id], onDelete: Cascade)
+
+  createdAt DateTime @default(now())
+  updatedAt DateTime @updatedAt
+
+  @@index([stripeCustomerId])
+}
